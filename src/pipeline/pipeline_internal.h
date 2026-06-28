@@ -25,6 +25,14 @@
 /* Route node QN buffer size (must fit __route__METHOD__/full/url/path) */
 #define CBM_ROUTE_QN_SIZE 768
 
+/* Canonicalize route-path parameter placeholders (":id", "{id}", "<id>",
+ * "${...}") to a single "{}" token so that client call sites and server
+ * handlers rendezvous on the same Route QN regardless of framework syntax.
+ * Parameter names are intentionally discarded ("/u/{id}" and "/u/{slug}" both
+ * canonicalize to "/u/{}"). The result never exceeds the input length, so
+ * out_sz >= strlen(in) + 1 always suffices. Returns out. */
+const char *cbm_route_canon_path(const char *in, char *out, size_t out_sz);
+
 /* Time unit conversions */
 #define CBM_NS_PER_SEC 1000000000LL
 #define CBM_US_PER_SEC 1000000LL
@@ -80,6 +88,35 @@ void cbm_pipeline_set_pkgmap(CBMHashTable *map);
  * Caller must free() the returned string. */
 char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                   const char *module_path);
+
+/* Resolve an import to its in-graph target node, or NULL if unresolvable.
+ *
+ * Resolution order (first hit wins):
+ *   1. Module-path resolution (relative / pkgmap / fqn_module) → existing node.
+ *      This preserves the behavior for Python/TS/Go whose module path maps
+ *      directly to a sibling Module/File QN.
+ *   2. namespace_map[module_path-prefix] → File node QN (Java/Kotlin/C#/PHP
+ *      `using`/`import` of a NAMESPACE that the path-based QN cannot express).
+ *   3. Symbol-name fallback: the import's last path segment matched against an
+ *      in-graph definition node of the same simple name in a different file
+ *      (Rust `use crate::util::helper`, Java `import com.example.Util`, ...).
+ *
+ * `namespace_map` may be NULL (skips step 2).  `source_file_qn` is the importing
+ * file's __file__ QN, used to avoid self-imports in step 3. */
+const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
+                                                        const char *source_rel,
+                                                        const char *source_file_qn,
+                                                        const CBMImport *imp,
+                                                        CBMHashTable *namespace_map);
+
+/* Build a namespace → File-node-QN map from a set of extraction results.
+ * Each result that declared a namespace/package contributes one entry keyed by
+ * the namespace string (e.g. "App.Utils", "com.example").  Returns NULL when no
+ * results declared a namespace.  Caller frees via cbm_pipeline_namespace_map_free. */
+CBMHashTable *cbm_pipeline_namespace_map_build(const char *project_name,
+                                               CBMFileResult *const *results,
+                                               const char *const *rels, int count);
+void cbm_pipeline_namespace_map_free(CBMHashTable *map);
 
 /* Parse a manifest file and collect pkg entries. Returns true if basename matched. */
 bool cbm_pkgmap_try_parse(const char *basename, const char *rel_path, const char *source,
@@ -343,6 +380,18 @@ int cbm_parse_shell_source(const char *source, cbm_shell_result_t *out);
 /* Parse a Terraform file from source text. Returns 0 if parsed, -1 if empty. */
 int cbm_parse_terraform_source(const char *source, cbm_terraform_result_t *out);
 
+/* Helm Chart.yaml parse result: chart name + dependency chart names (#338). */
+enum { CBM_HELM_MAX_DEPS = 128, CBM_HELM_NAME_MAX = 128 };
+typedef struct {
+    char chart_name[CBM_HELM_NAME_MAX];
+    char deps[CBM_HELM_MAX_DEPS][CBM_HELM_NAME_MAX];
+    int dep_count;
+} cbm_helm_chart_t;
+
+/* Parse a Helm Chart.yaml: top-level `name:` and `dependencies:` list names.
+ * Returns 0 if parsed (name or deps found), -1 otherwise. */
+int cbm_parse_helm_chart(const char *source, cbm_helm_chart_t *out);
+
 /* Build an infrastructure QN. Caller must free the returned string. */
 char *cbm_infra_qn(const char *project_name, const char *rel_path, const char *infra_type,
                    const char *service_name);
@@ -460,6 +509,12 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx);
  * Opt-in: only runs when CBM_SEMANTIC_ENABLED=1. */
 int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx);
 
+/* Pre-dump pass: interprocedural complexity propagation (Tier B).
+ * Propagates per-function loop_depth along CALLS edges into a transitive
+ * worst-case nested-loop estimate (transitive_loop_depth) and flags call-graph
+ * cycles (recursive). Runs on the graph buffer before the dump. */
+void cbm_pipeline_pass_complexity(cbm_pipeline_ctx_t *ctx);
+
 /* ── Env URL scanner (pass_envscan.c) ────────────────────────────── */
 
 typedef struct {
@@ -485,5 +540,15 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 /* Pipeline accessors for incremental use */
 const char *cbm_pipeline_repo_path(const cbm_pipeline_t *p);
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p);
+/* Record committed graph size (#334 gate axis) from the incremental path,
+ * which cannot see the opaque cbm_pipeline struct. Call before the dump. */
+void cbm_pipeline_set_committed_counts(cbm_pipeline_t *p, int nodes, int edges);
+
+/* Parse a gRPC stub call "<service-stub>.<method>" into the canonical proto
+ * service name + method. Returns true ONLY when a recognized gRPC stub/client
+ * suffix is present (the stub-type signal that gates Route emission, #294).
+ * Exposed for testing. */
+bool extract_grpc_service_method(const char *callee, char *service, size_t srv_sz, char *method,
+                                 size_t meth_sz);
 
 #endif /* CBM_PIPELINE_INTERNAL_H */

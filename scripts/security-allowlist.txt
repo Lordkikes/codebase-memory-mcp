@@ -22,6 +22,10 @@ src/watcher/watcher.c:cbm_popen:git working tree status (git_is_dirty)
 src/watcher/watcher.c:cbm_popen:git file count (git_file_count)
 src/watcher/watcher.c:popen:via cbm_popen wrapper calls
 
+# ── Git context: git metadata resolution (repo paths validated via cbm_validate_shell_arg) ──
+src/git/git_context.c:cbm_popen:git rev-parse/symbolic-ref/merge-base metadata lookup
+src/git/git_context.c:popen:via cbm_popen wrapper call
+
 # ── MCP server: search and change detection ────────────────────────────────
 src/mcp/mcp.c:cbm_popen:search_code via grep (pattern in temp file, path validated)
 src/mcp/mcp.c:cbm_popen:detect_changes via git diff (args validated)
@@ -50,3 +54,4 @@ URL:https://github.com/DeusData/codebase-memory-mcp/releases/latest/download:bin
 URL:https://github.com/DeusData/codebase-memory-mcp/releases/latest:version check via redirect header
 URL:http://127.0.0.1:UI server binding (localhost only)
 URL:https://www.sqlite.org/c3ref/c_checkpoint_full.html:sqlite WAL checkpoint API doc reference (comment only, not a network call)
+URL:https://github.com/DeusData/codebase-memory-mcp:project repository self-reference in update/star notice (src/mcp/mcp.c)

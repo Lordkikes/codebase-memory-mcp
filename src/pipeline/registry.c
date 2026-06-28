@@ -12,6 +12,14 @@
 #include "foundation/constants.h"
 
 enum { REG_INIT_CAP = 16, REG_MIN_CANDIDATES = 3, REG_RESOLVED = 1, REG_SUFFIX_ALLOC = 2 };
+/* Names with more registered definitions than this are unresolvable by name
+ * alone: candidate_count_penalty already floors their confidence to ~3/count
+ * (<= 0.006 at 256), so the emitted edge is noise — while the candidate walk
+ * (reachability + scoring per candidate, re-done per file) is the dominant
+ * resolution cost on identifier-dense repos. On the Linux kernel, 274 names
+ * exceed 256 candidates ("list_head" 7188, "flags" 5520, "dev" 4374, ...) and
+ * accounted for ~900 s of the 987 s usage-resolution CPU. Bail out early. */
+enum { REG_MAX_CANDIDATES = 256 };
 #define REG_FULL_CONF 1.0
 #define REG_HALF_PENALTY 0.5
 
@@ -76,10 +84,23 @@ struct cbm_registry {
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
 
-/* Extract last dot-separated segment from a QN. Returns pointer into s. */
+/* Extract the last path segment from a QN. Returns pointer into s.
+ * Recognizes both '.' (most langs) and Rust/C++ '::' separators, so a
+ * scoped callee like "lib::square" yields "square" rather than the whole
+ * scoped path (which never matches the by-name index). */
 static const char *simple_name(const char *qn) {
-    const char *last = strrchr(qn, '.');
-    return last ? last + SKIP_ONE : qn;
+    const char *dot = strrchr(qn, '.');
+    const char *seg = dot ? dot + SKIP_ONE : qn;
+    /* Find the last "::" and, if it sits after the last '.', use the
+     * segment following it. */
+    const char *colons = NULL;
+    for (const char *p = qn; (p = strstr(p, "::")) != NULL; p += 2) {
+        colons = p;
+    }
+    if (colons && colons + 2 > seg) {
+        seg = colons + 2;
+    }
+    return seg;
 }
 
 /* Extract everything before the last dot. Returns heap-allocated string. */
@@ -335,6 +356,73 @@ static cbm_resolution_t empty_result(void) {
     return r;
 }
 
+/* ── Perl builtin guard (#459 follow-up: call-graph noise) ──────────
+ * Curated subset of perlfunc core builtins. When a Perl CALL resolves
+ * only by the generic short-name matcher (no LSP, no import, after the
+ * same-module/name-lookup chain), a builtin name like `push`/`shift`/
+ * `keys` must NOT be wired to a project sub that merely shares the name
+ * — that is virtually always a false positive. A genuine intra-project
+ * call is resolved by earlier (LSP/textual) stages before this guard.
+ * MUST stay sorted ASCII-ascending for bsearch. */
+static const char *const PERL_BUILTINS[] = {
+    "abs",       "atan2",   "binmode", "bless",     "caller",   "chdir",    "chmod",   "chomp",
+    "chop",      "chown",   "chr",     "chroot",    "close",    "closedir", "cos",     "defined",
+    "delete",    "die",     "do",      "each",      "eof",      "eval",     "exec",    "exists",
+    "exit",      "fork",    "gmtime",  "goto",      "grep",     "hex",      "index",   "int",
+    "join",      "keys",    "last",    "lc",        "lcfirst",  "length",   "local",   "localtime",
+    "log",       "lstat",   "map",     "mkdir",     "my",       "next",     "oct",     "open",
+    "opendir",   "ord",     "our",     "pop",       "pos",      "print",    "printf",  "push",
+    "quotemeta", "rand",    "read",    "readdir",   "readline", "redo",     "ref",     "rename",
+    "require",   "return",  "reverse", "rindex",    "rmdir",    "say",      "scalar",  "seek",
+    "shift",     "sin",     "sleep",   "sort",      "splice",   "split",    "sprintf", "sqrt",
+    "srand",     "stat",    "substr",  "system",    "time",     "uc",       "ucfirst", "undef",
+    "unlink",    "unshift", "values",  "wantarray", "warn",     "write",
+};
+
+static int perl_builtin_cmp(const void *key, const void *elem) {
+    return strcmp((const char *)key, *(const char *const *)elem);
+}
+
+/* True if `name` is one of the curated Perl core builtins. Used to suppress
+ * generic-resolver CALLS edges from Perl builtin invocations to project subs
+ * that happen to share the builtin's name. Perl-scoped: callers gate on the
+ * file language so no other language's resolution is affected. */
+bool cbm_perl_is_builtin(const char *name) {
+    if (!name || !name[0]) {
+        return false;
+    }
+    return bsearch(name, PERL_BUILTINS, sizeof(PERL_BUILTINS) / sizeof(PERL_BUILTINS[0]),
+                   sizeof(PERL_BUILTINS[0]), perl_builtin_cmp) != NULL;
+}
+
+/* Decide whether a *resolved* Perl call edge is generic-resolver noise that
+ * should be suppressed (#476). Returns true only for Perl, only for a builtin
+ * invocation or a method call, and only when the registry landed the match via
+ * a WEAK short-name strategy. High-confidence import/same-module strategies
+ * (same_module, import_map, import_map_suffix) are KEPT so a genuine same-file
+ * or imported call to a builtin-named sub still resolves — only the weak
+ * short-name guesses (suffix_match, unique_name) are dropped. `strategy` is the
+ * cbm_resolution_t.strategy of a non-empty match;
+ * NULL/empty (no match) returns false. Pure + side-effect-free so the
+ * suppression contract is unit-testable without a full pipeline. */
+bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *callee_name,
+                                     const char *strategy) {
+    if (!is_perl) {
+        return false;
+    }
+    if (!(is_method || cbm_perl_is_builtin(callee_name))) {
+        return false;
+    }
+    if (!strategy || !strategy[0]) {
+        return false;
+    }
+    if (strcmp(strategy, "same_module") == 0 || strcmp(strategy, "import_map") == 0 ||
+        strcmp(strategy, "import_map_suffix") == 0) {
+        return false; /* high-confidence import/same-module match — keep the genuine edge */
+    }
+    return true; /* weak short-name match (suffix_match / unique_name / …) → drop */
+}
+
 /* ── Lifecycle ──────────────────────────────────────────────────── */
 
 cbm_registry_t *cbm_registry_new(void) {
@@ -444,28 +532,6 @@ int cbm_registry_size(const cbm_registry_t *r) {
 /* ── Resolution ──────────────────────────────────────────────────── */
 
 /* Callback context for import_map_suffix scan */
-struct ims_ctx {
-    const char *resolved_dot; /* "proj.other." */
-    size_t resolved_dot_len;
-    const char *dot_suffix; /* ".Foo" */
-    size_t dot_suffix_len;
-    const char *found_key;
-};
-
-static void ims_scan(const char *key, void *value, void *ud) {
-    (void)value;
-    struct ims_ctx *ctx = ud;
-    if (ctx->found_key) {
-        return; /* already found */
-    }
-    size_t klen = strlen(key);
-    if (klen >= ctx->resolved_dot_len + ctx->dot_suffix_len &&
-        strncmp(key, ctx->resolved_dot, ctx->resolved_dot_len) == 0 &&
-        strcmp(key + klen - ctx->dot_suffix_len, ctx->dot_suffix) == 0) {
-        ctx->found_key = key;
-    }
-}
-
 /* Strategy 1: Import map lookup (exact → suffix fallback) */
 static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
                                            const char *suffix, const char **keys, const char **vals,
@@ -510,24 +576,30 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
         return (cbm_resolution_t){stored_key, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
     }
 
-    /* import_map_suffix fallback: scan for QNs starting with resolved+"."
-     * and ending with "."+suffix */
+    /* import_map_suffix fallback: find a QN starting with resolved+"." and
+     * ending with "."+suffix. Any such QN's last segment equals the last
+     * segment of suffix, so probe the by_name index and tail-check the (few)
+     * candidates instead of cbm_ht_foreach over the WHOLE exact table — that
+     * scan ran per unresolved call and dominated elasticsearch's resolve
+     * phase (94% of samples: 700k-entry foreach + strlen per entry). */
     if (suffix && suffix[0]) {
         char resolved_dot[CBM_SZ_512];
         char dot_suffix[CBM_SZ_256];
         snprintf(resolved_dot, sizeof(resolved_dot), "%s.", resolved);
         snprintf(dot_suffix, sizeof(dot_suffix), ".%s", suffix);
-        struct ims_ctx ctx = {
-            .resolved_dot = resolved_dot,
-            .resolved_dot_len = strlen(resolved_dot),
-            .dot_suffix = dot_suffix,
-            .dot_suffix_len = strlen(dot_suffix),
-            .found_key = NULL,
-        };
-        cbm_ht_foreach(r->exact, ims_scan, &ctx);
-        if (ctx.found_key) {
-            return (cbm_resolution_t){ctx.found_key, "import_map_suffix", CONF_IMPORT_MAP_SUFFIX,
-                                      REG_RESOLVED};
+        qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(suffix));
+        if (arr) {
+            size_t rd_len = strlen(resolved_dot);
+            size_t ds_len = strlen(dot_suffix);
+            for (int i = 0; i < arr->count; i++) {
+                const char *qn = arr->items[i];
+                size_t klen = strlen(qn);
+                if (klen >= rd_len + ds_len && strncmp(qn, resolved_dot, rd_len) == 0 &&
+                    strcmp(qn + klen - ds_len, dot_suffix) == 0) {
+                    return (cbm_resolution_t){qn, "import_map_suffix", CONF_IMPORT_MAP_SUFFIX,
+                                              REG_RESOLVED};
+                }
+            }
         }
     }
     return empty_result();
@@ -582,6 +654,63 @@ static cbm_resolution_t resolve_multi_with_imports(const qn_array_t *arr, const 
     return empty_result();
 }
 
+/* Confidence for a full qualified-tail match (Strategy 3.5). A package- or
+ * namespace-qualified callee that uniquely matches one candidate's full tail is
+ * as trustworthy as a same-module hit. */
+#define CONF_QUALIFIED_SUFFIX 0.90
+
+/* When a callee is package/namespace-qualified (Foo::Bar::sub or Foo.Bar.sub),
+ * disambiguate among same-simple-name candidates by matching the FULL qualified
+ * tail against each candidate QN at a segment boundary. Returns the sole
+ * candidate whose QN equals or ends with ".<dotted-callee>", or NULL when zero
+ * or several candidates match (the caller then falls back to bare-name scoring).
+ *
+ * Fixes qualified cross-file calls collapsing onto one namespace when the bare
+ * symbol name is defined in several — e.g. Perl's Foo::Bar::run and Foo::Baz::run
+ * both reduce to "run", so the bare-name scorer would route every caller to a
+ * single winner. Language agnostic: callees with no separator return NULL and
+ * leave behavior unchanged. */
+static const char *qualified_suffix_match(const qn_array_t *arr, const char *callee_name) {
+    /* Normalize "::" → "." so the tail composes with dotted candidate QNs. */
+    char dotted[CBM_SZ_512];
+    size_t w = 0;
+    for (const char *s = callee_name; *s && w + SKIP_ONE < sizeof(dotted);) {
+        if (s[0] == ':' && s[1] == ':') {
+            dotted[w++] = '.';
+            s += 2;
+        } else {
+            dotted[w++] = *s++;
+        }
+    }
+    dotted[w] = '\0';
+    /* Must be qualified (contain a '.') — a bare name matches every candidate
+     * and carries no disambiguating signal. */
+    if (!strchr(dotted, '.')) {
+        return NULL;
+    }
+    const char *match = NULL;
+    for (int i = 0; i < arr->count; i++) {
+        const char *qn = arr->items[i];
+        size_t qlen = strlen(qn);
+        if (qlen < w) {
+            continue;
+        }
+        const char *tail = qn + (qlen - w);
+        if (strcmp(tail, dotted) != 0) {
+            continue;
+        }
+        /* Segment boundary: tail is the whole QN or is preceded by '.'. */
+        if (tail != qn && tail[-1] != '.') {
+            continue;
+        }
+        if (match) {
+            return NULL; /* ambiguous — more than one qualified tail matches */
+        }
+        match = qn;
+    }
+    return match;
+}
+
 /* Strategy 3+4: Name lookup + suffix match */
 static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char *callee_name,
                                             const char *module_qn, const char **import_vals,
@@ -590,6 +719,19 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
     qn_array_t *arr = cbm_ht_get(r->by_name, lookup);
     if (!arr || arr->count == 0) {
         return empty_result();
+    }
+    if (arr->count > REG_MAX_CANDIDATES) {
+        return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
+    }
+
+    /* Strategy 3.5: a qualified callee disambiguates among multiple same-name
+     * candidates by full qualified tail, before bare-name scoring collapses
+     * them onto a single winner. */
+    if (arr->count > 1) {
+        const char *q = qualified_suffix_match(arr, callee_name);
+        if (q) {
+            return (cbm_resolution_t){q, "qualified_suffix", CONF_QUALIFIED_SUFFIX, REG_RESOLVED};
+        }
     }
 
     /* Strategy 3: unique name */
@@ -632,18 +774,29 @@ cbm_resolution_t cbm_registry_resolve(const cbm_registry_t *r, const char *calle
         }
     }
 
-    /* Split callee: "pkg.Func" → prefix="pkg", suffix="Func" */
+    /* Split callee at the first path separator: "pkg.Func" → prefix="pkg",
+     * suffix="Func".  Rust/C++ use "::" rather than ".", so honor whichever
+     * separator appears first ("lib::square" → prefix="lib", suffix="square").
+     * Both separators are unambiguous, so handling "::" never affects "."-only
+     * callees. */
     char prefix[CBM_SZ_256] = {0};
     const char *suffix = NULL;
     const char *dot = strchr(callee_name, '.');
-    if (dot) {
-        size_t plen = dot - callee_name;
+    const char *colons = strstr(callee_name, "::");
+    const char *sep = dot;
+    size_t sep_len = SKIP_ONE; /* length of '.' */
+    if (colons && (!sep || colons < sep)) {
+        sep = colons;
+        sep_len = 2; /* length of "::" */
+    }
+    if (sep) {
+        size_t plen = sep - callee_name;
         if (plen >= sizeof(prefix)) {
             plen = sizeof(prefix) - SKIP_ONE;
         }
         memcpy(prefix, callee_name, plen);
         prefix[plen] = '\0';
-        suffix = dot + SKIP_ONE;
+        suffix = sep + sep_len;
     } else {
         snprintf(prefix, sizeof(prefix), "%s", callee_name);
     }
@@ -705,6 +858,9 @@ cbm_fuzzy_result_t cbm_registry_fuzzy_resolve(const cbm_registry_t *r, const cha
     qn_array_t *arr = cbm_ht_get(r->by_name, lookup);
     if (!arr || arr->count == 0) {
         return no_match;
+    }
+    if (arr->count > REG_MAX_CANDIDATES) {
+        return no_match; /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
     }
 
     bool have_imports = (import_map_vals && import_map_count > 0);
