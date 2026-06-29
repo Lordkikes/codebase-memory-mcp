@@ -63,6 +63,9 @@ void cbm_pipeline_cancel(cbm_pipeline_t *p);
  * owned by the pipeline. Valid until cbm_pipeline_free(). */
 const char *cbm_pipeline_project_name(const cbm_pipeline_t *p);
 
+/* Override the derived project name with a sanitized user-provided label. */
+bool cbm_pipeline_set_project_name(cbm_pipeline_t *p, const char *name);
+
 /* Get the index mode (CBM_MODE_FULL, CBM_MODE_MODERATE, CBM_MODE_FAST). */
 int cbm_pipeline_get_mode(const cbm_pipeline_t *p);
 
@@ -99,6 +102,12 @@ char *cbm_pipeline_fqn_compute(const char *project, const char *rel_path, const 
 
 /* Module QN: project.dir.parts (no name). Caller must free(). */
 char *cbm_pipeline_fqn_module(const char *project, const char *rel_path);
+
+/* Language-aware module QN. When `module_is_dir` is true (Java/Go package
+ * semantics) the module is derived from the CONTAINING DIRECTORY (the filename
+ * stem is dropped), so it agrees with the extraction-side def QNs; when false
+ * it is exactly cbm_pipeline_fqn_module(). Caller must free(). */
+char *cbm_pipeline_fqn_module_dir(const char *project, const char *rel_path, bool module_is_dir);
 
 /* Folder QN: project.dir.parts. Caller must free(). */
 char *cbm_pipeline_fqn_folder(const char *project, const char *rel_dir);
